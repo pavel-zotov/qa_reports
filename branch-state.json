@@ -26,7 +26,7 @@
  "semi-joins-v5": "e1a767df263bc9fb63deace28d24d50701c0447e",
  "trace-failed-attach": "1ab2ad8af59cb22ca97ab5911ee822600e93c6e6",
  "trace-psql-compile": "dd375c3613aff45a6357824dad41360b6f9b4968",
- "v4.0-release": "a78bfd57852a2a3e30464342d5308a5ce028e675",
+ "v4.0-release": "70cf2d353f5a48eb53e9351feb837a5fb3d2b0c7",
  "v5.0-release": "d7366d6e8620a5b1db53adcb5ff1af38744a43e7",
  "v6-hash-outer-joins": "6fc4b98d22b26a099385ebea6f35fb777dd301aa",
  "v6-trace-io-stats-per-tablespace": "bde7edac59566acd460da805821bed5dfae260bf",
