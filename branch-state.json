@@ -29,7 +29,7 @@
  "trace-failed-attach": "1ab2ad8af59cb22ca97ab5911ee822600e93c6e6",
  "trace-psql-compile": "dd375c3613aff45a6357824dad41360b6f9b4968",
  "v4.0-release": "d942c67a7c6ed0d6f7a2ee2d79c0905124baf211",
- "v5.0-release": "f73596d1182a82c851f6c5b5d1a2d8e6bbb3581f",
+ "v5.0-release": "ef386e5c97b3536739cdb9bbbac7ebcc70f7f78e",
  "v6-hash-outer-joins": "6fc4b98d22b26a099385ebea6f35fb777dd301aa",
  "v6-trace-io-stats-per-tablespace": "bde7edac59566acd460da805821bed5dfae260bf",
  "work/7809": "10c2e8ec013c8a166d22c303a3eb6840459aaec6",
