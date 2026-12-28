@@ -1,0 +1,480 @@
+name: firebird-qa-activity-monitor
+
+on:
+  schedule:
+    - cron: '6-59/10 * * * *' # every 10 minutes (:06,:16,:26...); the slots sit away
+                              # from the top of the hour, where the GitHub scheduler
+                              # is busiest and drops planned runs
+  workflow_dispatch:          # manual runs and the local trigger script
+
+# The workflow watches activity of OTHER users in FirebirdSQL/firebird-qa:
+#   pulls/       - new PRs, new comments and reviews, new commits in open PRs
+#   issues/      - new issues, new comments
+#   discussions/ - new discussions, new comments and replies
+# Activity of pavel-zotov is never reported.
+# Emails go per section and per event group (items / comments / commits);
+# one event -> 'New push ... : <id>', two or more -> 'New pushes ... (N) <id_first> <id_last>'.
+# The seen-events state lives in qa-activity-state.json. The first run without
+# the state file only seeds the baseline and sends no email.
+
+permissions:
+  contents: write             # the workflow commits qa-activity-state.json back
+
+concurrency:
+  group: qa-activity-monitor  # serializes runs: a queued run later sees the fresh
+  cancel-in-progress: false   # state and exits quietly instead of sending a duplicate
+
+jobs:
+  check-and-notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: master         # master tip AT THE TIME OF THE RUN, not of the dispatch
+
+      - name: Watch FirebirdSQL/firebird-qa activity and send emails
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        run: |
+          cat > qa_notify.py <<'PYEOF'
+          import json
+          import os
+          import smtplib
+          import ssl
+          import subprocess
+          from datetime import datetime, timezone
+          from email.message import EmailMessage
+
+          # Watch GitHub activity (pull requests, issues, discussions) in the repository
+          # FirebirdSQL/firebird-qa and send one email per group of new events.
+          # Own activity of user pavel-zotov is never reported.
+          # The seen-events state lives in qa-activity-state.json; the first run
+          # (no state file) only seeds the baseline and sends nothing.
+
+          REPO = 'FirebirdSQL/firebird-qa'
+          WEB = 'https://github.com/' + REPO
+          TO = 'p519446@yandex.ru'
+          ME = 'pavel-zotov'
+          ME_ALIASES = {'pavel-zotov', 'pavel zotov'}
+          STATE_FILE = 'qa-activity-state.json'
+          SECTIONS = ('pulls', 'issues', 'discussions')
+          GROUPS = ('items', 'comments', 'commits')
+          KEEP_IDS = 300            # comment ids kept in the state; older ids drop out
+          FIRST_LINE_MAX = 160
+
+          def gh(path):
+              return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+
+          def parse_dt(raw):
+              return datetime.fromisoformat(raw.replace('Z', '+00:00')).astimezone(timezone.utc)
+
+          def fmt_utc(dt):
+              return dt.strftime('%Y-%m-%d %H:%M:%S') + ' UTC'
+
+          def first_line(text, limit=FIRST_LINE_MAX):
+              text = (text or '').strip()
+              line = text.splitlines()[0] if text else ''
+              if len(line) > limit:
+                  line = line[:limit - 1] + '...'
+              return line
+
+          def is_me(login, name=None):
+              if login:
+                  return login.lower() == ME
+              return (name or '').strip().lower() in ME_ALIASES
+
+          def keep_last(ids, n=KEEP_IDS):
+              return ids[-n:]
+
+          def remember(ids_list, ids_set, val):
+              ids_list.append(val)
+              ids_set.add(val)
+
+          def walk_disc(comments):
+              """Flatten discussion comments together with their replies."""
+              out = []
+              for c in comments:
+                  out.append(c)
+                  out.extend(walk_disc(c.get('replies', [])))
+              return out
+
+          # ---------- state ----------
+
+          state = {}
+          if os.path.exists(STATE_FILE):
+              with open(STATE_FILE, encoding='utf-8') as f:
+                  state = json.load(f)
+          fresh = not state
+
+          def ids_pair(key):
+              lst = list(state.get(key, []))
+              return lst, set(lst)
+
+          seen_issue_comments, seen_issue_comments_set = ids_pair('seen_issue_comments')
+          seen_review_comments, seen_review_comments_set = ids_pair('seen_review_comments')
+          seen_disc_comments, seen_disc_comments_set = ids_pair('seen_disc_comments')
+          seen_issues = set(state.get('seen_issues', []))
+          seen_prs = set(state.get('seen_prs', []))
+          seen_discussions = set(state.get('seen_discussions', []))
+          prev_disc_updated = state.get('disc_updated', {})
+          prev_open_prs = state.get('open_prs', {})   # n -> {head, updated, max_review}
+
+          events = {s: {g: [] for g in GROUPS} for s in SECTIONS}
+          notes = {s: {g: [] for g in GROUPS} for s in SECTIONS}
+
+          def add_event(section, group, when, author, ident, lines):
+              events[section][group].append({'time': when, 'author': author, 'id': ident, 'lines': lines})
+
+          titles = {}          # issue/PR number -> title, filled from the feeds
+          disc_titles = {}     # discussion number -> title
+          title_cache = {}     # number -> title, fetched on demand
+          pull_probe = {}      # number -> True when the number belongs to a pull request
+
+          def item_title(number):
+              if number in titles:
+                  return titles[number]
+              if number not in title_cache:
+                  try:
+                      title_cache[number] = gh('repos/%s/issues/%d' % (REPO, number)).get('title', '')
+                  except Exception:
+                      title_cache[number] = ''
+              return title_cache[number]
+
+          def is_pull_number(number):
+              """True when the number belongs to a pull request, False for an issue."""
+              if number in seen_prs:
+                  return True
+              if number not in pull_probe:
+                  try:
+                      gh('repos/%s/pulls/%d' % (REPO, number))
+                      pull_probe[number] = True
+                  except Exception:
+                      pull_probe[number] = False
+              return pull_probe[number]
+
+          def register_new_pr(item, number, web_link):
+              seen_prs.add(number)
+              add_event('pulls', 'items', parse_dt(item['created_at']),
+                        (item.get('user') or {}).get('login') or 'ghost', '#%d' % number,
+                        ['New pull request: ' + item.get('title', ''), web_link])
+
+          def handle_head_change(number, old_head, new_head, title):
+              """Commits pushed to the branch of an open pull request."""
+              try:
+                  d = gh('repos/%s/compare/%s...%s' % (REPO, old_head, new_head))
+                  commits = d.get('commits', [])
+                  total = d.get('total_commits')
+              except Exception as exc:
+                  print('compare failed:', exc)
+                  try:
+                      c1 = gh('repos/%s/commits/%s' % (REPO, new_head))
+                      when = parse_dt(c1['commit']['committer']['date'])
+                      name = c1['commit']['author'].get('name', '?')
+                      login = (c1.get('author') or {}).get('login')
+                  except Exception:
+                      when = datetime.now(timezone.utc)
+                      name, login = '?', None
+                  if not is_me(login, name):
+                      add_event('pulls', 'commits', when, login or name, new_head[:7],
+                                ['New commit in pull request #%d "%s":' % (number, title),
+                                 '    (history was rewritten; the commit list is unavailable)',
+                                 '    ' + WEB + '/commit/' + new_head])
+                  return
+              included = [c for c in commits
+                          if not is_me((c.get('author') or {}).get('login'),
+                                       c['commit']['author'].get('name'))]
+              if total and total > len(commits):
+                  notes['pulls']['commits'].append('(list truncated: showing %d of %s commits)'
+                                                   % (len(included), total))
+              for c in included:
+                  when = parse_dt(c['commit']['committer']['date'])
+                  login = (c.get('author') or {}).get('login')
+                  name = c['commit']['author'].get('name') or '?'
+                  add_event('pulls', 'commits', when, login or name, c['sha'][:7],
+                            ['New commit in pull request #%d "%s":' % (number, title),
+                             '    ' + first_line(c['commit']['message']),
+                             '    ' + WEB + '/commit/' + c['sha']])
+
+          def process_reviews(number, old, entry, title):
+              """Reviews submitted to an open pull request."""
+              try:
+                  revs = gh('repos/%s/pulls/%d/reviews?per_page=20' % (REPO, number))
+              except Exception as exc:
+                  print('reviews fetch failed:', exc)
+                  return
+              max_seen = (old or {}).get('max_review', 0)
+              for r in revs:
+                  if r['id'] <= max_seen:
+                      continue
+                  max_seen = r['id']
+                  if old is None:
+                      continue    # brand-new PR: remember its reviews without events
+                  if r.get('submitted_at') is None:
+                      continue    # pending review, not submitted yet
+                  if is_me((r.get('user') or {}).get('login')):
+                      continue
+                  if r.get('state') not in ('APPROVED', 'CHANGES_REQUESTED') \
+                          and not (r.get('body') or '').strip():
+                      continue    # bare COMMENTED review: its line comments arrive via the feed
+                  state_word = {'APPROVED': 'Approved',
+                                'CHANGES_REQUESTED': 'Changes requested'}.get(r.get('state'), 'Review')
+                  add_event('pulls', 'comments', parse_dt(r['submitted_at']),
+                            (r.get('user') or {}).get('login') or 'ghost', '#%d' % number,
+                            ['%s review on pull request #%d "%s":' % (state_word, number, title),
+                             '    ' + first_line(r.get('body')),
+                             '    ' + r['html_url']])
+              entry['max_review'] = max_seen
+
+          # ---------- seeding on the first run ----------
+
+          if fresh:
+              for item in gh('repos/%s/issues?state=all&sort=created&direction=desc&per_page=50' % REPO):
+                  number = item['number']
+                  titles[number] = item.get('title', '')
+                  if 'pull_request' in item:
+                      seen_prs.add(number)
+                  else:
+                      seen_issues.add(number)
+              for p in gh('repos/%s/pulls?state=all&per_page=100' % REPO):
+                  seen_prs.add(p['number'])
+                  titles[p['number']] = p.get('title', '')
+              open_now = {}
+              for p in gh('repos/%s/pulls?state=open&per_page=100' % REPO):
+                  rev_max = 0
+                  try:
+                      revs = gh('repos/%s/pulls/%d/reviews?per_page=20' % (REPO, p['number']))
+                      rev_max = max([r['id'] for r in revs] or [0])
+                  except Exception:
+                      pass
+                  open_now[str(p['number'])] = {'head': p['head']['sha'], 'updated': p['updated_at'],
+                                                'max_review': rev_max}
+              for c in gh('repos/%s/issues/comments?sort=created&direction=desc&per_page=30' % REPO):
+                  remember(seen_issue_comments, seen_issue_comments_set, str(c['id']))
+              for c in gh('repos/%s/pulls/comments?sort=created&direction=desc&per_page=30' % REPO):
+                  remember(seen_review_comments, seen_review_comments_set, str(c['id']))
+              disc_now = {}
+              for d in gh('repos/%s/discussions?per_page=100' % REPO):
+                  seen_discussions.add(d['number'])
+                  disc_now[str(d['number'])] = d['updated_at']
+                  try:
+                      for c in walk_disc(gh('repos/%s/discussions/%d/comments?per_page=100'
+                                            % (REPO, d['number']))):
+                          remember(seen_disc_comments, seen_disc_comments_set, str(c['id']))
+                  except Exception:
+                      pass
+              json.dump({
+                  'seen_issues': sorted(seen_issues),
+                  'seen_prs': sorted(seen_prs),
+                  'seen_discussions': sorted(seen_discussions),
+                  'seen_issue_comments': seen_issue_comments,
+                  'seen_review_comments': seen_review_comments,
+                  'seen_disc_comments': seen_disc_comments,
+                  'disc_updated': disc_now,
+                  'open_prs': open_now,
+              }, open(STATE_FILE, 'w', encoding='utf-8'), indent=1, sort_keys=True)
+              print('first run: baseline seeded, no emails sent')
+              summary = 'seeded'
+              out = os.environ.get('GITHUB_OUTPUT')
+              if out:
+                  with open(out, 'a', encoding='utf-8') as f:
+                      f.write('sent<<EOF\n' + summary + '\nEOF\n')
+                      f.write('allsent=true\n')
+              raise SystemExit(0)
+
+          # ---------- new pull requests and issues ----------
+
+          for item in gh('repos/%s/issues?state=all&sort=created&direction=desc&per_page=50' % REPO):
+              number = item['number']
+              titles[number] = item.get('title', '')
+              if 'pull_request' in item:
+                  if number not in seen_prs:
+                      register_new_pr(item, number, WEB + '/pull/' + str(number))
+              elif number not in seen_issues:
+                  seen_issues.add(number)
+                  add_event('issues', 'items', parse_dt(item['created_at']),
+                            (item.get('user') or {}).get('login') or 'ghost', '#%d' % number,
+                            ['New issue: ' + item.get('title', ''), WEB + '/issues/' + str(number)])
+
+          # ---------- open pull requests: head commits and reviews ----------
+
+          open_prs_snapshot = {}
+          for p in gh('repos/%s/pulls?state=open&per_page=100' % REPO):
+              number = p['number']
+              titles[number] = p.get('title', '')
+              if number not in seen_prs:
+                  register_new_pr(p, number, WEB + '/pull/' + str(number))
+              old = prev_open_prs.get(str(number))
+              entry = {'head': p['head']['sha'], 'updated': p['updated_at'],
+                       'max_review': (old or {}).get('max_review', 0)}
+              if old and old['head'] != entry['head']:
+                  handle_head_change(number, old['head'], entry['head'], p.get('title', ''))
+              if old is None or old['updated'] != p['updated_at']:
+                  process_reviews(number, old, entry, p.get('title', ''))
+              open_prs_snapshot[str(number)] = entry
+
+          # ---------- comments on issues and pull requests ----------
+
+          for c in gh('repos/%s/issues/comments?sort=created&direction=desc&per_page=30' % REPO):
+              cid = str(c['id'])
+              if cid in seen_issue_comments_set:
+                  continue
+              remember(seen_issue_comments, seen_issue_comments_set, cid)
+              author = (c.get('user') or {}).get('login') or 'ghost'
+              if is_me(author):
+                  continue
+              parent = int(c['issue_url'].rsplit('/', 1)[1])
+              if parent in seen_prs or is_pull_number(parent):
+                  seen_prs.add(parent)
+                  section, kind = 'pulls', 'pull request'
+              else:
+                  section, kind = 'issues', 'issue'
+              add_event(section, 'comments', parse_dt(c['created_at']), author, '#%d' % parent,
+                        ['Comment on %s #%d "%s":' % (kind, parent, item_title(parent)),
+                         '    ' + first_line(c.get('body')),
+                         '    ' + c['html_url']])
+
+          for c in gh('repos/%s/pulls/comments?sort=created&direction=desc&per_page=30' % REPO):
+              cid = str(c['id'])
+              if cid in seen_review_comments_set:
+                  continue
+              remember(seen_review_comments, seen_review_comments_set, cid)
+              author = (c.get('user') or {}).get('login') or 'ghost'
+              if is_me(author):
+                  continue
+              parent = int(c['pull_request_url'].rsplit('/', 1)[1])
+              seen_prs.add(parent)
+              add_event('pulls', 'comments', parse_dt(c['created_at']), author, '#%d' % parent,
+                        ['Review comment on pull request #%d "%s":' % (parent, item_title(parent)),
+                         '    ' + first_line(c.get('body')),
+                         '    ' + c['html_url']])
+
+          # ---------- discussions ----------
+
+          disc_now = {}
+          for d in gh('repos/%s/discussions?per_page=100' % REPO):
+              number = d['number']
+              disc_titles[number] = d.get('title', '')
+              disc_now[str(number)] = d['updated_at']
+              if number not in seen_discussions:
+                  seen_discussions.add(number)
+                  add_event('discussions', 'items', parse_dt(d['created_at']),
+                            (d.get('user') or {}).get('login') or 'ghost', '#%d' % number,
+                            ['New discussion: ' + d.get('title', ''), d['html_url']])
+              elif prev_disc_updated.get(str(number)) != d['updated_at']:
+                  try:
+                      all_c = walk_disc(gh('repos/%s/discussions/%d/comments?per_page=100'
+                                           % (REPO, number)))
+                  except Exception as exc:
+                      print('discussion comments fetch failed:', exc)
+                      continue
+                  for c in all_c:
+                      cid = str(c['id'])
+                      if cid in seen_disc_comments_set:
+                          continue
+                      remember(seen_disc_comments, seen_disc_comments_set, cid)
+                      author = (c.get('user') or {}).get('login') or 'ghost'
+                      if is_me(author):
+                          continue
+                      add_event('discussions', 'comments', parse_dt(c['created_at']), author,
+                                '#%d' % number,
+                                ['Comment on discussion #%d "%s":' % (number, disc_titles[number]),
+                                 '    ' + first_line(c.get('body')),
+                                 '    ' + c['html_url']])
+
+          # ---------- emails ----------
+
+          def send(subject, body):
+              msg = EmailMessage()
+              msg['From'] = 'Firebird QA monitor <' + os.environ['SMTP_USERNAME'] + '>'
+              msg['To'] = TO
+              msg['Subject'] = subject
+              msg.set_content(body)
+              with smtplib.SMTP_SSL('smtp.yandex.ru', 465, timeout=60,
+                                    context=ssl.create_default_context()) as smtp:
+                  smtp.login(os.environ['SMTP_USERNAME'], os.environ['SMTP_PASSWORD'])
+                  smtp.send_message(msg)
+
+          sent = []
+          errors = []
+          for section in SECTIONS:
+              for group in GROUPS:
+                  evs = sorted(events[section][group], key=lambda e: e['time'])
+                  if not evs:
+                      continue
+                  numbered = len(evs) > 1
+                  body_lines = []
+                  for i, e in enumerate(evs, 1):
+                      body_lines.append(('%d) ' % i if numbered else '')
+                                        + fmt_utc(e['time']) + ' — ' + e['author'])
+                      for ln in e['lines']:
+                          body_lines.append('    ' + ln)
+                      body_lines.append('')
+                  for note in notes[section][group]:
+                      body_lines.append(note)
+                      body_lines.append('')
+                  authors = [e['author'] for e in evs]
+                  who = ('[' + authors[0] + '] ') if len(set(authors)) == 1 else ''
+                  hm = evs[-1]['time'].strftime('%H:%M')
+                  ids = [e['id'] for e in evs]
+                  if len(ids) == 1:
+                      subject = '%s%s. New push in firebird-qa/%s/ branch: %s' % (who, hm, section, ids[0])
+                  else:
+                      subject = '%s%s. New pushes in firebird-qa/%s/ branch (%d) %s %s' % (
+                          who, hm, section, len(ids), ids[0], ids[-1])
+                  try:
+                      send(subject, '\n'.join(body_lines))
+                      sent.append('firebird-qa/%s %s: %d' % (section, group, len(evs)))
+                  except Exception as exc:
+                      errors.append('firebird-qa/%s %s: %r' % (section, group, exc))
+                      print('SEND FAILED for firebird-qa/%s %s:' % (section, group), exc)
+
+          # ---------- save the state ----------
+
+          json.dump({
+              'seen_issues': sorted(seen_issues),
+              'seen_prs': sorted(seen_prs),
+              'seen_discussions': sorted(seen_discussions),
+              'seen_issue_comments': keep_last(seen_issue_comments),
+              'seen_review_comments': keep_last(seen_review_comments),
+              'seen_disc_comments': keep_last(seen_disc_comments),
+              'disc_updated': disc_now,
+              'open_prs': open_prs_snapshot,
+          }, open(STATE_FILE, 'w', encoding='utf-8'), indent=1, sort_keys=True)
+
+          summary = '; '.join(sent) if sent else 'no changes'
+          print('emails sent:', summary)
+          out = os.environ.get('GITHUB_OUTPUT')
+          if out:
+              with open(out, 'a', encoding='utf-8') as f:
+                  f.write('sent<<EOF\n' + summary + '\nEOF\n')
+                  f.write('allsent=' + ('true' if not errors else 'false') + '\n')
+PYEOF
+          python qa_notify.py
+
+      - name: Save new monitor state
+        if: steps.detect.outputs.allsent == 'true'
+        run: |
+          git config user.name  'monitor-bot'
+          git config user.email 'actions@users.noreply.github.com'
+          git add qa-activity-state.json
+          if git diff --cached --quiet; then
+            echo 'nothing to save'
+            exit 0
+          fi
+          git commit -m 'update qa-activity-state'
+          for i in 1 2 3; do
+            if git push; then exit 0; fi
+            echo "push attempt $i failed, rebasing onto current master and retrying"
+            git pull --rebase -X theirs origin master
+            sleep 20
+          done
+          exit 1
+
+      - name: Fail if some emails were not sent
+        if: steps.detect.outputs.allsent != 'true'
+        run: |
+          echo "some emails failed to send; state NOT saved so the next run retries them"
+          exit 1
