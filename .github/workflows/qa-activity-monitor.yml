@@ -451,7 +451,7 @@ jobs:
               with open(out, 'a', encoding='utf-8') as f:
                   f.write('sent<<EOF\n' + summary + '\nEOF\n')
                   f.write('allsent=' + ('true' if not errors else 'false') + '\n')
-PYEOF
+          PYEOF
           python qa_notify.py
 
       - name: Save new monitor state
