@@ -30,6 +30,7 @@
  "trace-psql-compile": "dd375c3613aff45a6357824dad41360b6f9b4968",
  "v4.0-release": "bf88d3ad479f7d075a5f6169b91026aff27bf908",
  "v5.0-release": "b2f94f0f52769b28d400113bd40d6bb17e60ea7a",
+ "v5.5-release": "c6c6cfe00ebf6940ad363e3586a5fa26e969e034",
  "v6-hash-outer-joins": "6fc4b98d22b26a099385ebea6f35fb777dd301aa",
  "v6-trace-io-stats-per-tablespace": "4d6283dea90b3344f0e45472026d9565fdbc1abc",
  "work/7809": "10c2e8ec013c8a166d22c303a3eb6840459aaec6",
